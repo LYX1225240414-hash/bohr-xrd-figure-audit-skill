@@ -19,9 +19,15 @@ import os
 import re
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# Hard wall-clock budget for the whole script, seconds. The platform allows 900 s per
+# case including the agent's own work, so the script must never spend minutes waiting
+# for a converter that will not work: it degrades to the bundled rasteriser instead.
+TIME_BUDGET = 120.0
 
 
 # ---------------------------------------------------------------- helpers
@@ -566,6 +572,10 @@ class Runner(object):
         with open(out_svg, 'w', encoding='utf-8') as f:
             f.write(new_text)
 
+        # Deliver the audit first: if the bitmap export stalls, the SVG and the report
+        # must already exist on disk instead of the run producing nothing.
+        self.write_outputs(case_id, payload, out_svg, {}, 'partial', geometry_kept,
+                           text, new_text)
         png = self.export_png(tool, out_svg)
         status = 'ok'
         if not geometry_kept:
@@ -1118,13 +1128,19 @@ class Runner(object):
     def export_png(self, tool, out_svg):
         out_png = os.path.join(self.out, 'figure.png')
         attempts = []
+        deadline = time.monotonic() + TIME_BUDGET
         if tool:
             for args in ([out_svg, out_png], ['--input', out_svg, '--output', out_png],
                          ['-i', out_svg, '-o', out_png], [out_svg]):
+                left = deadline - time.monotonic()
+                if left < 10:
+                    attempts.append('converter budget exhausted')
+                    break
                 cmd = [sys.executable, tool] + args
                 attempts.append(' '.join(cmd))
                 try:
-                    subprocess.run(cmd, capture_output=True, timeout=180, cwd=self.pkg)
+                    subprocess.run(cmd, capture_output=True, cwd=self.pkg,
+                                   timeout=min(20.0, left))
                 except (OSError, subprocess.SubprocessError):
                     continue
                 if os.path.exists(out_png) and os.path.getsize(out_png) > 100:
@@ -1146,9 +1162,10 @@ class Runner(object):
         raster = os.path.join(HERE, 'svg_raster.py')
         if os.path.exists(raster):
             attempts.append('bundled rasteriser')
+            left = deadline - time.monotonic()
             try:
                 subprocess.run([sys.executable, raster, out_svg, out_png],
-                               capture_output=True, timeout=300)
+                               capture_output=True, timeout=max(10.0, min(60.0, left)))
             except (OSError, subprocess.SubprocessError):
                 pass
             if os.path.exists(out_png) and os.path.getsize(out_png) > 100:
